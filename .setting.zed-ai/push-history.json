@@ -1,0 +1,28 @@
+[
+  {
+    "id": 1772175704488,
+    "timestamp": "2026-02-27T07:01:44.489Z",
+    "repo_name": "zed-ai",
+    "project_path": "/home/lls/zed/zed-0.225.9",
+    "remote_name": "origin",
+    "local_branch": "master",
+    "remote_branch": "master",
+    "message": "禁用自动更新，修改 Config 按钮",
+    "success": true,
+    "error": null,
+    "exit_code": 0
+  },
+  {
+    "id": 1772168603277,
+    "timestamp": "2026-02-27T05:03:23.277Z",
+    "repo_name": "zed-ai",
+    "project_path": "/home/lls/zed/zed-0.225.9",
+    "remote_name": "origin",
+    "local_branch": "master",
+    "remote_branch": "master",
+    "message": "修复 MCP 配置保存和加载问题",
+    "success": true,
+    "error": null,
+    "exit_code": 0
+  }
+]

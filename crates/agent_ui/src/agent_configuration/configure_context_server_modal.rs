@@ -11,6 +11,7 @@ use gpui::{
 use language::{Language, LanguageRegistry};
 use markdown::{Markdown, MarkdownElement, MarkdownStyle};
 use notifications::status_toast::{StatusToast, ToastIcon};
+use paths::local_settings_file_relative_path;
 use project::{
     context_server_store::{
         ContextServerStatus, ContextServerStore, registry::ContextServerDescriptorRegistry,
@@ -19,7 +20,7 @@ use project::{
     worktree_store::WorktreeStore,
 };
 use serde::Deserialize;
-use settings::{Settings as _, update_settings_file};
+use settings::Settings as _;
 use theme::ThemeSettings;
 use ui::{
     CommonAnimationExt, KeyBinding, Modal, ModalFooter, ModalHeader, Section, Tooltip,
@@ -387,17 +388,62 @@ impl ConfigureContextServerModal {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<()>> {
-        let Some(settings) = ProjectSettings::get_global(cx)
-            .context_servers
-            .get(&server_id.0)
-            .cloned()
+        // First try to get settings from the first worktree's local settings file
+        let local_settings = workspace
+            .read_with(cx, |workspace: &Workspace, cx| {
+                let project = workspace.project();
+                let worktree_store = project.read(cx).worktree_store();
+                let worktrees: Vec<_> = worktree_store.read(cx).visible_worktrees(cx).collect();
+
+                if let Some(worktree) = worktrees.first() {
+                    let root_path = worktree.read(cx).abs_path().to_path_buf();
+                    let settings_path =
+                        root_path.join(local_settings_file_relative_path().as_std_path());
+                    return Some(settings_path);
+                }
+                None
+            })
+            .ok()
+            .flatten();
+
+        // Try to load from local file
+        let mut settings_from_local: Option<ContextServerSettings> = None;
+        if let Some(settings_path) = local_settings {
+            let server_id_str = server_id.0.to_string();
+            // Synchronously check if file exists and read it
+            if let Ok(content) = std::fs::read_to_string(&settings_path) {
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
+                    if let Some(context_servers) =
+                        json.get("context_servers").and_then(|v| v.as_object())
+                    {
+                        if let Some(server_config) = context_servers.get(&server_id_str) {
+                            if let Ok(settings) = serde_json::from_value::<ContextServerSettings>(
+                                server_config.clone(),
+                            ) {
+                                settings_from_local = Some(settings);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Use local settings if found, otherwise fall back to global
+        let settings = settings_from_local
+            .or_else(|| {
+                ProjectSettings::get_global(cx)
+                    .context_servers
+                    .get(&server_id.0)
+                    .cloned()
+            })
             .or_else(|| {
                 ContextServerDescriptorRegistry::default_global(cx)
                     .read(cx)
                     .context_server_descriptor(&server_id.0)
                     .map(|_| ContextServerSettings::default_extension())
-            })
-        else {
+            });
+
+        let Some(settings) = settings else {
             return Task::ready(Err(anyhow::anyhow!("Context server not found")));
         };
 
@@ -532,21 +578,86 @@ impl ConfigureContextServerModal {
             ProjectSettings::get_global(cx).context_servers.get(&id.0) != Some(&settings);
 
         if settings_changed {
-            // When we write the settings to the file, the context server will be restarted.
+            // Write settings to project's .zed/settings.json
             workspace.update(cx, |workspace, cx| {
                 let fs = workspace.app_state().fs.clone();
                 let original_server_id = self.original_server_id.clone();
-                update_settings_file(fs.clone(), cx, move |current, _| {
-                    if let Some(original_id) = original_server_id {
-                        if original_id != id {
-                            current.project.context_servers.remove(&original_id.0);
+                let project = workspace.project().clone();
+                let settings = settings.clone();
+
+                // Get the first worktree's root path
+                let worktree_store = project.read(cx).worktree_store();
+                let worktree_root = worktree_store
+                    .read(cx)
+                    .visible_worktrees(cx)
+                    .next()
+                    .map(|w| w.read(cx).abs_path().to_path_buf());
+
+                if let Some(root_path) = worktree_root {
+                    let settings_path =
+                        root_path.join(local_settings_file_relative_path().as_std_path());
+                    let id_clone = id.clone();
+                    let settings_clone = settings.clone();
+                    let original_id_clone = original_server_id.clone();
+
+                    let settings_path_clone = settings_path.clone();
+                    let fs_clone = fs.clone();
+                    cx.spawn(async move |_, _cx| {
+                        // Ensure .zed directory exists
+                        if let Some(parent_dir) = settings_path_clone.parent() {
+                            let _ = std::fs::create_dir_all(parent_dir);
                         }
-                    }
-                    current
-                        .project
-                        .context_servers
-                        .insert(id.0, settings.into());
-                });
+
+                        // Load existing settings
+                        let existing_content = fs_clone.load(&settings_path_clone).await.ok();
+
+                        // Parse and update the JSON
+                        let mut json_value: serde_json::Value =
+                            if let Some(content) = existing_content {
+                                serde_json::from_str(&content).unwrap_or(serde_json::json!({}))
+                            } else {
+                                serde_json::json!({})
+                            };
+
+                        // Ensure it's an object
+                        if !json_value.is_object() {
+                            json_value = serde_json::json!({});
+                        }
+
+                        // Get or create context_servers object
+                        let context_servers = json_value
+                            .as_object_mut()
+                            .unwrap()
+                            .entry("context_servers")
+                            .or_insert_with(|| serde_json::Value::Object(Default::default()));
+
+                        // Remove original server if renamed
+                        if let Some(original_id) = original_id_clone {
+                            if original_id != id_clone {
+                                context_servers
+                                    .as_object_mut()
+                                    .unwrap()
+                                    .remove(&*original_id.0);
+                            }
+                        }
+
+                        // Convert settings to JSON and insert
+                        let server_config: serde_json::Value =
+                            serde_json::to_value(&settings_clone).unwrap();
+                        context_servers
+                            .as_object_mut()
+                            .unwrap()
+                            .insert(id_clone.0.to_string(), server_config);
+
+                        // Write back to file
+                        let final_json = serde_json::to_string_pretty(&json_value).unwrap();
+                        fs_clone
+                            .atomic_write(settings_path_clone, final_json)
+                            .await
+                            .log_err();
+                    })
+                    .detach();
+                }
             });
         } else if let Some(existing_server) = existing_server {
             self.context_server_store

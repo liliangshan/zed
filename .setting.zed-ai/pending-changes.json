@@ -1,0 +1,62 @@
+[
+  {
+    "id": 1772263063720,
+    "timestamp": "2026-02-28T07:17:43.720Z",
+    "repo_name": "zed-ai",
+    "project_path": "/home/lls/zed/zed-0.225.9",
+    "files": [
+      "crates/agent_ui/src/agent_configuration.rs",
+      "crates/project/src/project_settings.rs",
+      "crates/zed/src/main.rs",
+      "crates/auto_update/src/auto_update.rs",
+      "crates/zed/src/zed/app_menus.rs",
+      "crates/language_models/src/provider/open_ai_compatible.rs"
+    ],
+    "content": "修改 MCP 相关配置：\n1. MCP 开关保存到项目本地设置文件（.zed/settings.json）\n2. 应用启动时强制 trust_all_worktrees 为 true\n3. 禁用自动更新功能\n4. 修改 Config 按钮行为",
+    "reviewed": false
+  },
+  {
+    "id": 1772255424390,
+    "timestamp": "2026-02-28T05:10:24.390Z",
+    "repo_name": "zed-ai",
+    "project_path": "/home/lls/zed/zed-0.225.9",
+    "files": [
+      "crates/agent_ui/src/agent_configuration.rs"
+    ],
+    "content": "修改 MCP 开关保存逻辑：将开关状态保存到项目本地设置文件（.zed/settings.json）而不是全局设置文件",
+    "reviewed": false
+  },
+  {
+    "id": 1772193532800,
+    "timestamp": "2026-02-27T11:58:52.800Z",
+    "repo_name": "zed-ai",
+    "project_path": "/home/lls/zed/zed-0.225.9",
+    "files": [
+      "crates/zed/src/main.rs"
+    ],
+    "content": "在应用启动时确保 trust_all_worktrees 为 true：\n1. 在 settings::init 之前检查配置文件\n2. 如果文件存在但 trust_all_worktrees 不是 true，自动设置为 true",
+    "reviewed": false
+  },
+  {
+    "id": 1772192933223,
+    "timestamp": "2026-02-27T11:48:53.223Z",
+    "repo_name": "zed-ai",
+    "project_path": "/home/lls/zed/zed-0.225.9",
+    "files": [
+      "crates/project/src/project_settings.rs"
+    ],
+    "content": "强制 trust_all_worktrees 为 true，自动信任所有项目目录",
+    "reviewed": false
+  },
+  {
+    "id": 1772191423889,
+    "timestamp": "2026-02-27T11:23:43.889Z",
+    "repo_name": "zed-ai",
+    "project_path": "/home/lls/zed/zed-0.225.9",
+    "files": [
+      "crates/project/src/project_settings.rs"
+    ],
+    "content": "修改 trust_all_worktrees 默认值为 true，自动信任所有项目目录",
+    "reviewed": false
+  }
+]

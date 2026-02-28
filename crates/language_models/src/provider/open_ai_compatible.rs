@@ -15,7 +15,8 @@ use open_ai::{
     responses::{Request as ResponseRequest, StreamEvent as ResponsesStreamEvent, stream_response},
     stream_completion,
 };
-use settings::{Settings, SettingsStore};
+use settings::{Settings, SettingsStore, update_settings_file};
+use fs::Fs;
 use std::sync::Arc;
 use ui::{ElevationIndex, Tooltip, prelude::*};
 use ui_input::InputField;
@@ -406,17 +407,29 @@ impl LanguageModel for OpenAiCompatibleLanguageModel {
 
 struct ConfigurationView {
     api_key_editor: Entity<InputField>,
+    api_url_editor: Entity<InputField>,
     state: Entity<State>,
     load_credentials_task: Option<Task<()>>,
 }
 
 impl ConfigurationView {
     fn new(state: Entity<State>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let api_url = state.read(cx).settings.api_url.clone();
+        let api_url_value = api_url.clone();
+        let api_url_editor = cx.new(|cx| {
+            InputField::new(window, cx, api_url_value.as_str()).label("API URL")
+        });
+
+        // Get the stored API key to display in the editor
+        let stored_api_key = state.read(cx).api_key_state.key(state.read(cx).settings.api_url.as_str())
+            .map(|k| k.to_string())
+            .unwrap_or_default();
+        let api_key_value = stored_api_key.clone();
         let api_key_editor = cx.new(|cx| {
             InputField::new(
                 window,
                 cx,
-                "000000000000000000000000000000000000000000000000000",
+                api_key_value.as_str(),
             )
         });
 
@@ -442,41 +455,88 @@ impl ConfigurationView {
 
         Self {
             api_key_editor,
+            api_url_editor,
             state,
             load_credentials_task,
         }
     }
 
-    fn save_api_key(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
-        let api_key = self.api_key_editor.read(cx).text(cx).trim().to_string();
-        if api_key.is_empty() {
+    fn save_api_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let api_url = self.api_url_editor.read(cx).text(cx).trim().to_string();
+        if api_url.is_empty() {
             return;
         }
 
-        // url changes can cause the editor to be displayed again
-        self.api_key_editor
-            .update(cx, |input, cx| input.set_text("", window, cx));
+        let provider_id = self.state.read(cx).id.clone();
+        let fs = <dyn Fs>::global(cx);
+        let api_url_for_settings = api_url.clone();
+        update_settings_file(fs, cx, move |settings, _| {
+            if let Some(openai_compatible) = settings
+                .language_models
+                .as_mut()
+                .and_then(|lm| lm.openai_compatible.as_mut())
+            {
+                if let Some(provider_settings) = openai_compatible.get_mut(&provider_id) {
+                    provider_settings.api_url = api_url_for_settings;
+                }
+            }
+        });
+
+        let state = self.state.clone();
+        let api_url_clone = api_url.clone();
+        cx.spawn_in(window, async move |_, _cx| {
+            state
+                .update(_cx, |state, _cx| {
+                    state.settings.api_url = api_url_clone;
+                });
+        })
+        .detach();
+    }
+
+    fn save_api_key(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        let api_key = self.api_key_editor.read(cx).text(cx).trim().to_string();
+        let api_url = self.api_url_editor.read(cx).text(cx).trim().to_string();
+
+        // Only clear the key editor if we're actually saving a key
+        if !api_key.is_empty() {
+            self.api_key_editor
+                .update(cx, |input, cx| input.set_text("", window, cx));
+        }
+
+        let provider_id = self.state.read(cx).id.clone();
+        if !api_url.is_empty() {
+            let fs = <dyn Fs>::global(cx);
+            let api_url_for_settings = api_url.clone();
+            update_settings_file(fs, cx, move |settings, _| {
+                if let Some(openai_compatible) = settings
+                    .language_models
+                    .as_mut()
+                    .and_then(|lm| lm.openai_compatible.as_mut())
+                {
+                    if let Some(provider_settings) = openai_compatible.get_mut(&provider_id) {
+                        provider_settings.api_url = api_url_for_settings;
+                    }
+                }
+            });
+        }
 
         let state = self.state.clone();
         cx.spawn_in(window, async move |_, cx| {
             state
-                .update(cx, |state, cx| state.set_api_key(Some(api_key), cx))
+                .update(cx, |state, cx| {
+                    if !api_url.is_empty() {
+                        state.settings.api_url = api_url.clone();
+                    }
+                    state.set_api_key(Some(api_key), cx)
+                })
                 .await
         })
         .detach_and_log_err(cx);
     }
 
-    fn reset_api_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.api_key_editor
-            .update(cx, |input, cx| input.set_text("", window, cx));
-
-        let state = self.state.clone();
-        cx.spawn_in(window, async move |_, cx| {
-            state
-                .update(cx, |state, cx| state.set_api_key(None, cx))
-                .await
-        })
-        .detach_and_log_err(cx);
+    fn reset_api_key(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        // Do nothing - user can directly edit the input field
+        // This prevents accidental data loss when closing without saving
     }
 
     fn should_render_editor(&self, cx: &Context<Self>) -> bool {
@@ -492,11 +552,25 @@ impl Render for ConfigurationView {
 
         let api_key_section = if self.should_render_editor(cx) {
             v_flex()
-                .on_action(cx.listener(Self::save_api_key))
                 .child(Label::new("To use Zed's agent with an OpenAI-compatible provider, you need to add an API key."))
                 .child(
                     div()
                         .pt(DynamicSpacing::Base04.rems(cx))
+                        .child(self.api_url_editor.clone())
+                )
+                .child(
+                    div()
+                        .pt(DynamicSpacing::Base04.rems(cx))
+                        .child(
+                            Button::new("save_url", "Save URL")
+                                .style(ButtonStyle::Tinted(ui::TintColor::Accent))
+                                .on_click(cx.listener(|this, _, window, cx| this.save_api_url(window, cx))),
+                        )
+                )
+                .child(
+                    div()
+                        .pt(DynamicSpacing::Base04.rems(cx))
+                        .on_action(cx.listener(Self::save_api_key))
                         .child(self.api_key_editor.clone())
                 )
                 .child(
@@ -539,15 +613,12 @@ impl Render for ConfigurationView {
                     h_flex()
                         .flex_shrink_0()
                         .child(
-                            Button::new("reset-api-key", "Reset API Key")
+                            Button::new("reset-api-key", "Config")
                                 .label_size(LabelSize::Small)
-                                .icon(IconName::Undo)
+                                .icon(IconName::Settings)
                                 .icon_size(IconSize::Small)
                                 .icon_position(IconPosition::Start)
                                 .layer(ElevationIndex::ModalSurface)
-                                .when(env_var_set, |this| {
-                                    this.tooltip(Tooltip::text(format!("To reset your API key, unset the {env_var_name} environment variable.")))
-                                })
                                 .on_click(cx.listener(|this, _, window, cx| this.reset_api_key(window, cx))),
                         ),
                 )

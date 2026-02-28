@@ -27,15 +27,13 @@ if [[ -n $apt ]]; then
     g++
     libasound2-dev
     libfontconfig-dev
-    libgit2-dev
-    libglib2.0-dev
-    libssl-dev
-    libva-dev
-    libvulkan1
     libwayland-dev
     libx11-xcb-dev
     libxkbcommon-x11-dev
+    libssl-dev
     libzstd-dev
+    libvulkan1
+    libgit2-dev
     make
     cmake
     clang
@@ -80,7 +78,6 @@ if [[ -n $dnf ]] || [[ -n $yum ]]; then
     cmake
     alsa-lib-devel
     fontconfig-devel
-    glib2-devel
     wayland-devel
     libxcb-devel
     libxkbcommon-x11-devel
@@ -145,7 +142,6 @@ if [[ -n $zyp ]]; then
     fontconfig-devel
     gcc
     gcc-c++
-    glib2-devel
     git
     gzip
     jq
@@ -179,7 +175,6 @@ if [[ -n $pacman ]]; then
     cmake
     alsa-lib
     fontconfig
-    glib2
     wayland
     libgit2
     libxcb
@@ -210,7 +205,6 @@ if [[ -n $xbps ]]; then
     gcc
     alsa-lib-devel
     fontconfig-devel
-    glib-devel
     libxcb-devel
     libxkbcommon-devel
     libzstd-devel
@@ -232,7 +226,6 @@ if [[ -n $emerge ]]; then
   deps=(
     app-arch/zstd
     app-misc/jq
-    dev-libs/glib
     dev-libs/openssl
     dev-libs/wayland
     dev-util/cmake
