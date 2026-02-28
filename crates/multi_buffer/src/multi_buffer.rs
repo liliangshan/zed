@@ -595,12 +595,14 @@ impl DiffState {
                             base_text_changed_range,
                             extended_range: _,
                         }) => {
-                            this.inverted_buffer_diff_changed(
-                                diff,
-                                main_buffer,
-                                base_text_changed_range.clone(),
-                                cx,
-                            );
+                            if let Some(base_text_changed_range) = base_text_changed_range.clone() {
+                                this.inverted_buffer_diff_changed(
+                                    diff,
+                                    main_buffer,
+                                    base_text_changed_range,
+                                    cx,
+                                )
+                            }
                             cx.emit(Event::BufferDiffChanged);
                         }
                         BufferDiffEvent::LanguageChanged => {
@@ -624,7 +626,7 @@ pub struct MultiBufferSnapshot {
     diffs: TreeMap<BufferId, DiffStateSnapshot>,
     diff_transforms: SumTree<DiffTransform>,
     excerpt_ids: SumTree<ExcerptIdMapping>,
-    replaced_excerpts: Arc<HashMap<ExcerptId, ExcerptId>>,
+    replaced_excerpts: TreeMap<ExcerptId, ExcerptId>,
     non_text_state_update_count: usize,
     edit_count: usize,
     is_dirty: bool,
@@ -1160,11 +1162,12 @@ impl MultiBuffer {
             },
         );
         this.singleton = true;
-        this.set_excerpts_for_path(
-            PathKey::sorted(0),
-            buffer.clone(),
-            [Point::zero()..buffer.read(cx).max_point()],
-            0,
+        let buffer_id = buffer.read(cx).remote_id();
+        this.push_excerpts(
+            buffer,
+            [ExcerptRange::new(text::Anchor::min_max_range_for_buffer(
+                buffer_id,
+            ))],
             cx,
         );
         this
@@ -1733,6 +1736,18 @@ impl MultiBuffer {
         }
     }
 
+    pub fn push_excerpts<O>(
+        &mut self,
+        buffer: Entity<Buffer>,
+        ranges: impl IntoIterator<Item = ExcerptRange<O>>,
+        cx: &mut Context<Self>,
+    ) -> Vec<ExcerptId>
+    where
+        O: text::ToOffset,
+    {
+        self.insert_excerpts_after(ExcerptId::max(), buffer, ranges, cx)
+    }
+
     #[instrument(skip_all)]
     fn merge_excerpt_ranges<'a>(
         expanded_ranges: impl IntoIterator<Item = &'a ExcerptRange<Point>> + 'a,
@@ -1954,10 +1969,7 @@ impl MultiBuffer {
         *has_deleted_file = false;
         *has_conflict = false;
         *has_inverted_diff = false;
-        match Arc::get_mut(replaced_excerpts) {
-            Some(replaced_excerpts) => replaced_excerpts.clear(),
-            None => *replaced_excerpts = Default::default(),
-        }
+        replaced_excerpts.clear();
 
         let edits = Self::sync_diff_transforms(
             self.snapshot.get_mut(),
@@ -2190,19 +2202,7 @@ impl MultiBuffer {
         drop(snapshot);
 
         self.resize_excerpt(excerpt_ids[0], union_range, cx);
-        let removed = &excerpt_ids[1..];
-        for &excerpt_id in removed {
-            if let Some(path) = self.paths_by_excerpt.get(&excerpt_id) {
-                if let Some(excerpt_list) = self.excerpts_by_path.get_mut(path) {
-                    excerpt_list.retain(|id| *id != excerpt_id);
-                    if excerpt_list.is_empty() {
-                        let path = path.clone();
-                        self.excerpts_by_path.remove(&path);
-                    }
-                }
-            }
-        }
-        self.remove_excerpts(removed.iter().copied(), cx);
+        self.remove_excerpts(excerpt_ids[1..].iter().copied(), cx);
 
         excerpt_ids[0]
     }
@@ -2489,7 +2489,7 @@ impl MultiBuffer {
         &mut self,
         diff: Entity<BufferDiff>,
         main_buffer: Entity<language::Buffer>,
-        diff_change_range: Option<Range<usize>>,
+        diff_change_range: Range<usize>,
         cx: &mut Context<Self>,
     ) {
         self.sync_mut(cx);
@@ -2509,10 +2509,6 @@ impl MultiBuffer {
         snapshot
             .diffs
             .insert_or_replace(base_text_buffer_id, new_diff);
-
-        let Some(diff_change_range) = diff_change_range else {
-            return;
-        };
 
         let excerpt_edits = snapshot.excerpt_edits_for_diff_change(buffer_state, diff_change_range);
         let edits = Self::sync_diff_transforms(
@@ -2709,12 +2705,7 @@ impl MultiBuffer {
         let base_text_buffer_id = snapshot.remote_id();
         let diff_change_range = 0..snapshot.len();
         self.snapshot.get_mut().has_inverted_diff = true;
-        self.inverted_buffer_diff_changed(
-            diff.clone(),
-            main_buffer.clone(),
-            Some(diff_change_range),
-            cx,
-        );
+        self.inverted_buffer_diff_changed(diff.clone(), main_buffer.clone(), diff_change_range, cx);
         self.diffs.insert(
             base_text_buffer_id,
             DiffState::new_inverted(diff, main_buffer, cx),
@@ -3736,21 +3727,11 @@ impl MultiBuffer {
         cx: &mut gpui::App,
     ) -> Entity<Self> {
         let multi = cx.new(|_| Self::new(Capability::ReadWrite));
-        for (ix, (text, ranges)) in excerpts.into_iter().enumerate() {
+        for (text, ranges) in excerpts {
             let buffer = cx.new(|cx| Buffer::local(text, cx));
-            let snapshot = buffer.read(cx).snapshot();
-            let excerpt_ranges = ranges
-                .into_iter()
-                .map(ExcerptRange::new)
-                .collect::<Vec<_>>();
+            let excerpt_ranges = ranges.into_iter().map(ExcerptRange::new);
             multi.update(cx, |multi, cx| {
-                multi.set_excerpt_ranges_for_path(
-                    PathKey::sorted(ix as u64),
-                    buffer,
-                    &snapshot,
-                    excerpt_ranges,
-                    cx,
-                )
+                multi.push_excerpts(buffer, excerpt_ranges, cx)
             });
         }
 
@@ -3884,8 +3865,7 @@ impl MultiBuffer {
                         .collect::<Vec<_>>()
                 );
 
-                let excerpt_id =
-                    self.insert_excerpts_after(ExcerptId::max(), buffer_handle, ranges, cx);
+                let excerpt_id = self.push_excerpts(buffer_handle.clone(), ranges, cx);
                 log::info!("Inserted with ids: {:?}", excerpt_id);
             } else {
                 let remove_count = rng.random_range(1..=excerpt_ids.len());
@@ -5392,8 +5372,8 @@ impl MultiBufferSnapshot {
             }
         }
 
-        let excerpt_start_position = ExcerptDimension(start);
         if self.diff_transforms.is_empty() {
+            let excerpt_start_position = ExcerptDimension(start);
             if let Some(excerpt) = item {
                 if excerpt.id != excerpt_id && excerpt_id != ExcerptId::max() {
                     return excerpt_start_position.0;
@@ -5427,9 +5407,10 @@ impl MultiBufferSnapshot {
                 .cursor::<Dimensions<ExcerptDimension<MBD>, OutputDimension<MBD>>>(());
             diff_transforms_cursor.next();
 
+            let excerpt_start_position = ExcerptDimension(start);
             if let Some(excerpt) = item {
                 if excerpt.id != excerpt_id && excerpt_id != ExcerptId::max() {
-                    return self.resolve_summary_for_min_or_max_anchor(
+                    return self.resolve_summary_for_anchor(
                         &Anchor::min(),
                         excerpt_start_position,
                         &mut diff_transforms_cursor,
@@ -5457,15 +5438,10 @@ impl MultiBufferSnapshot {
                 if diff_transforms_cursor.start().0 < position {
                     diff_transforms_cursor.seek_forward(&position, Bias::Left);
                 }
-                self.resolve_summary_for_anchor(
-                    &anchor,
-                    position,
-                    &mut diff_transforms_cursor,
-                    &excerpt.buffer,
-                )
+                self.resolve_summary_for_anchor(&anchor, position, &mut diff_transforms_cursor)
             } else {
                 diff_transforms_cursor.seek_forward(&excerpt_start_position, Bias::Left);
-                self.resolve_summary_for_min_or_max_anchor(
+                self.resolve_summary_for_anchor(
                     &Anchor::max(),
                     excerpt_start_position,
                     &mut diff_transforms_cursor,
@@ -5474,9 +5450,6 @@ impl MultiBufferSnapshot {
         }
     }
 
-    /// Maps an anchor's excerpt-space position to its output-space position by
-    /// walking the diff transforms. The cursor is shared across consecutive
-    /// calls, so it may already be partway through the transform list.
     fn resolve_summary_for_anchor<MBD>(
         &self,
         anchor: &Anchor,
@@ -5485,29 +5458,24 @@ impl MultiBufferSnapshot {
             DiffTransform,
             Dimensions<ExcerptDimension<MBD>, OutputDimension<MBD>>,
         >,
-        excerpt_buffer: &text::BufferSnapshot,
     ) -> MBD
     where
         MBD: MultiBufferDimension + Ord + Sub + AddAssign<<MBD as Sub>::Output>,
     {
         loop {
             let transform_end_position = diff_transforms.end().0;
-            let item = diff_transforms.item();
-            let at_transform_end = transform_end_position == excerpt_position && item.is_some();
-
-            // A right-biased anchor at a transform boundary belongs to the
-            // *next* transform, so advance past the current one.
-            if anchor.text_anchor.bias == Bias::Right && at_transform_end {
+            let at_transform_end =
+                transform_end_position == excerpt_position && diff_transforms.item().is_some();
+            if at_transform_end && anchor.text_anchor.bias == Bias::Right {
                 diff_transforms.next();
                 continue;
             }
 
             let mut position = diff_transforms.start().1;
-            match item {
+            match diff_transforms.item() {
                 Some(DiffTransform::DeletedHunk {
                     buffer_id,
                     base_text_byte_range,
-                    hunk_info,
                     ..
                 }) => {
                     if let Some(diff_base_anchor) = &anchor.diff_base_anchor
@@ -5515,8 +5483,6 @@ impl MultiBufferSnapshot {
                             self.diffs.get(buffer_id).map(|diff| diff.base_text())
                         && diff_base_anchor.is_valid(&base_text)
                     {
-                        // The anchor carries a diff-base position — resolve it
-                        // to a location inside the deleted hunk.
                         let base_text_offset = diff_base_anchor.to_offset(base_text);
                         if base_text_offset >= base_text_byte_range.start
                             && base_text_offset <= base_text_byte_range.end
@@ -5527,34 +5493,12 @@ impl MultiBufferSnapshot {
                                 );
                             position.0.add_text_dim(&position_in_hunk);
                         } else if at_transform_end {
-                            // diff_base offset falls outside this hunk's range;
-                            // advance to see if the next transform is a better fit.
                             diff_transforms.next();
                             continue;
                         }
-                    } else if at_transform_end
-                        && anchor
-                            .text_anchor
-                            .cmp(&hunk_info.hunk_start_anchor, excerpt_buffer)
-                            .is_gt()
-                    {
-                        // The anchor has no (valid) diff-base position, so it
-                        // belongs in the buffer content, not in the deleted
-                        // hunk. However, after an edit deletes the text between
-                        // the hunk boundary and this anchor, both resolve to
-                        // the same excerpt_position—landing us here on the
-                        // DeletedHunk left behind by the shared cursor. Use the
-                        // CRDT ordering to detect that the anchor is strictly
-                        // *past* the hunk boundary and skip to the following
-                        // BufferContent.
-                        diff_transforms.next();
-                        continue;
                     }
                 }
                 _ => {
-                    // On a BufferContent (or no transform). If the anchor
-                    // carries a diff_base_anchor it needs a DeletedHunk, so
-                    // advance to find one.
                     if at_transform_end && anchor.diff_base_anchor.is_some() {
                         diff_transforms.next();
                         continue;
@@ -5562,41 +5506,6 @@ impl MultiBufferSnapshot {
                     let overshoot = excerpt_position - diff_transforms.start().0;
                     position += overshoot;
                 }
-            }
-
-            return position.0;
-        }
-    }
-
-    /// Like `resolve_summary_for_anchor` but optimized for min/max anchors.
-    fn resolve_summary_for_min_or_max_anchor<MBD>(
-        &self,
-        anchor: &Anchor,
-        excerpt_position: ExcerptDimension<MBD>,
-        diff_transforms: &mut Cursor<
-            DiffTransform,
-            Dimensions<ExcerptDimension<MBD>, OutputDimension<MBD>>,
-        >,
-    ) -> MBD
-    where
-        MBD: MultiBufferDimension + Ord + Sub + AddAssign<<MBD as Sub>::Output>,
-    {
-        loop {
-            let transform_end_position = diff_transforms.end().0;
-            let item = diff_transforms.item();
-            let at_transform_end = transform_end_position == excerpt_position && item.is_some();
-
-            // A right-biased anchor at a transform boundary belongs to the
-            // *next* transform, so advance past the current one.
-            if anchor.text_anchor.bias == Bias::Right && at_transform_end {
-                diff_transforms.next();
-                continue;
-            }
-
-            let mut position = diff_transforms.start().1;
-            if let Some(DiffTransform::BufferContent { .. }) | None = item {
-                let overshoot = excerpt_position - diff_transforms.start().0;
-                position += overshoot;
             }
 
             return position.0;
@@ -5673,7 +5582,7 @@ impl MultiBufferSnapshot {
             let excerpt_start_position = ExcerptDimension(MBD::from_summary(&cursor.start().text));
             if let Some(excerpt) = cursor.item() {
                 if excerpt.id != excerpt_id && excerpt_id != ExcerptId::max() {
-                    let position = self.resolve_summary_for_min_or_max_anchor(
+                    let position = self.resolve_summary_for_anchor(
                         &Anchor::min(),
                         excerpt_start_position,
                         &mut diff_transforms_cursor,
@@ -5711,12 +5620,11 @@ impl MultiBufferSnapshot {
                         anchor,
                         position,
                         &mut diff_transforms_cursor,
-                        &excerpt.buffer,
                     ));
                 }
             } else {
                 diff_transforms_cursor.seek_forward(&excerpt_start_position, Bias::Left);
-                let position = self.resolve_summary_for_min_or_max_anchor(
+                let position = self.resolve_summary_for_anchor(
                     &Anchor::max(),
                     excerpt_start_position,
                     &mut diff_transforms_cursor,
@@ -7040,16 +6948,16 @@ impl MultiBufferSnapshot {
     /// afterwards.
     fn excerpt(&self, excerpt_id: ExcerptId) -> Option<&Excerpt> {
         let excerpt_id = self.latest_excerpt_id(excerpt_id);
+        let mut cursor = self.excerpts.cursor::<Option<&Locator>>(());
         let locator = self.try_excerpt_locator_for_id(excerpt_id)?;
-        let (_, _, item) =
-            self.excerpts
-                .find::<Option<&Locator>, _>((), &Some(locator), Bias::Left);
-        if let Some(excerpt) = item
+        cursor.seek(&Some(locator), Bias::Left);
+        if let Some(excerpt) = cursor.item()
             && excerpt.id == excerpt_id
         {
             return Some(excerpt);
-        } else if item.is_none() && excerpt_id == ExcerptId::max() {
-            return self.excerpts.last();
+        } else if cursor.item().is_none() && excerpt_id == ExcerptId::max() {
+            cursor.prev();
+            return cursor.item();
         }
         None
     }
